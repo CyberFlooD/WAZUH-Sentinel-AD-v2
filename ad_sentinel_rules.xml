@@ -4,7 +4,7 @@
 ║       The Ultimate AD Detection Pack for Wazuh by Dudix                        ║
 ║                                                                                ║
 ║  Auteur  : Florian Dudaev (alias Dudix) - github.com/CyberFlooD                ║
-║  Licence : MIT                                                                 ║
+║  Licence : DRL 1.1                                                             ║
 ║  Cible   : Wazuh manager 4.3+ (testé contre le ruleset 4.14.11)                ║
 ║                                                                                ║
 ║  Règles de conception (à respecter pour toute contribution) :                  ║
