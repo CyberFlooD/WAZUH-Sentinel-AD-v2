@@ -2,8 +2,7 @@
 
 <img src="./img/wazuh_sentinel_ad4.png"/>
 
-![Wazuh](https://img.shields.io/badge/Wazuh-4.3%2B-blue) ![MITRE ATT&CK](https://img.shields.io/badge/MITRE-ATT%26CK-red) ![License](https://img.shields.io/badge/license-MIT-green)
-
+![Wazuh](https://img.shields.io/badge/Wazuh-4.3%2B-blue) ![MITRE ATT&CK](https://img.shields.io/badge/MITRE-ATT%26CK-red) ![License](https://img.shields.io/badge/license-DRL%201.1-green)
 ## Description
 
 59 règles Wazuh pour détecter les attaques contre **Active Directory**. Elles s'appuient sur les journaux Sécurité des DC, Sysmon et PowerShell, avec un mapping MITRE ATT&CK.
@@ -104,7 +103,7 @@ Testez la requête sur le DC avant de la déployer : `wevtutil qe Security /q:"<
 
 ## 📄 Licence
 
-MIT : faites-vous plaisir, modifiez, partagez et créditez si vous l'utilisez :)
+Ce projet est sous Detection Rule License (DRL) 1.1 : vous pouvez utiliser et modifier ces règles librement, à condition de créditer l'auteur (Florian Dudaev – WAZUH-Sentinel-AD) :)
 
 ## 🙋 Auteur
 
