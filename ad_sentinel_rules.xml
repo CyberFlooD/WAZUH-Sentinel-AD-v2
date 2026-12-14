@@ -1,0 +1,848 @@
+<!--
+╔════════════════════════════════════════════════════════════════════════════════╗
+║             WAZUH-SENTINEL-AD : ULTIMATE RULES  v1.0 (12/2026)                 ║
+║       The Ultimate AD Detection Pack for Wazuh by Dudix                        ║
+║                                                                                ║
+║  Auteur  : Florian Dudaev (alias Dudix) - github.com/CyberFlooD                ║
+║  Licence : MIT                                                                 ║
+║  Cible   : Wazuh manager 4.3+ (testé contre le ruleset 4.14.11)                ║
+║                                                                                ║
+║  Règles de conception (à respecter pour toute contribution) :                  ║
+║   1. Chaque règle a un parent Windows (if_sid 60xxx / 61xxx / 91801).          ║
+║      Une règle "racine" ne voit JAMAIS les events Windows (catégorie syslog    ║
+║      par défaut, le décodeur eventchannel est de catégorie ossec).             ║
+║   2. Noms de champs en lowerCamelCase, comme les produit le décodeur           ║
+║      eventchannel : win.eventdata.commandLine, targetUserName, ...             ║
+║   3. Regex en type="pcre2" ; insensibilité à la casse via (?i).                ║
+║      L'attribut case_sensitive n'existe pas dans Wazuh (il est ignoré).        ║
+║   4. Corrélation : <if_sid>B</if_sid> + <if_matched_sid>A</if_matched_sid>     ║
+║      + timeframe/frequency. Un seul if_matched_sid par règle.                  ║
+║   5. Groupes privilégiés identifiés par SID/RID (indépendant de la langue :    ║
+║      "Admins du domaine" = "Domain Admins" = RID 512).                         ║
+║                                                                                ║
+║  Prérequis de journalisation : voir README (audit avancé, SACL, Sysmon, ...)   ║
+║  Plage d'IDs : 410100 - 410299                                                 ║
+╚════════════════════════════════════════════════════════════════════════════════╝
+-->
+
+<!-- ============================================================================
+     1. CREDENTIAL ACCESS : DCSync, Kerberos, LSASS, NTDS
+     ============================================================================ -->
+<group name="windows,ad,sentinel_ad,credential_access,">
+
+  <!-- DCSync : demande de réplication (DS-Replication-Get-Changes[-All] / -In-Filtered-Set)
+       par un compte qui n'est ni un DC (finit par $) ni le compte Entra Connect (MSOL_).
+       Prérequis : "Audit Directory Service Access" + SACL d'audit sur la racine du domaine. -->
+  <rule id="410100" level="15">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^4662$</field>
+    <field name="win.eventdata.accessMask">^0x100$</field>
+    <field name="win.eventdata.properties" type="pcre2">(?i)1131f6aa-9c07-11d1-f79f-00c04fc2dcd2|1131f6ad-9c07-11d1-f79f-00c04fc2dcd2|89e95b76-444d-4c62-991a-0facbeda640c</field>
+    <field name="win.eventdata.subjectUserName" type="pcre2" negate="yes">(?i)\$$|^MSOL_</field>
+    <description>DCSync : réplication AD demandée par $(win.eventdata.subjectDomainName)\$(win.eventdata.subjectUserName) (compte non-DC)</description>
+    <mitre>
+      <id>T1003.006</id>
+    </mitre>
+    <group>dcsync,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Kerberoasting : TGS chiffré en RC4 (0x17) ou DES (0x1/0x3) pour un compte de service utilisateur -->
+  <rule id="410101" level="10">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^4769$</field>
+    <field name="win.eventdata.ticketEncryptionType" type="pcre2">^0x(17|18|1|3)$</field>
+    <field name="win.eventdata.status">^0x0$</field>
+    <field name="win.eventdata.serviceName" type="pcre2" negate="yes">(?i)\$$|^krbtgt$</field>
+    <description>Kerberoasting possible : ticket de service RC4/DES pour $(win.eventdata.serviceName) demandé par $(win.eventdata.targetUserName) depuis $(win.eventdata.ipAddress)</description>
+    <mitre>
+      <id>T1558.003</id>
+    </mitre>
+    <group>kerberoasting,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Kerberoasting massif : 5 tickets RC4 depuis la même IP en 2 minutes -->
+  <rule id="410102" level="14" frequency="5" timeframe="120">
+    <if_sid>410101</if_sid>
+    <if_matched_sid>410101</if_matched_sid>
+    <same_field>win.eventdata.ipAddress</same_field>
+    <description>Kerberoasting massif : plusieurs tickets RC4 demandés depuis $(win.eventdata.ipAddress)</description>
+    <mitre>
+      <id>T1558.003</id>
+    </mitre>
+    <group>kerberoasting,correlation,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- AS-REP Roasting : TGT émis sans pré-authentification (PreAuthType 0) -->
+  <rule id="410103" level="12">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^4768$</field>
+    <field name="win.eventdata.preAuthType">^0$</field>
+    <field name="win.eventdata.status">^0x0$</field>
+    <description>AS-REP Roasting : TGT émis sans pré-authentification pour $(win.eventdata.targetUserName) depuis $(win.eventdata.ipAddress)</description>
+    <mitre>
+      <id>T1558.004</id>
+    </mitre>
+    <group>asreproast,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Ticket forgé (Golden/Silver/Diamond) : KRB_AP_ERR_BAD_INTEGRITY ou TGT présenté pour un compte inconnu -->
+  <rule id="410104" level="12">
+    <if_sid>60104</if_sid>
+    <field name="win.system.eventID">^4769$</field>
+    <field name="win.eventdata.status" type="pcre2">(?i)^0x1f$</field>
+    <description>Ticket Kerberos forgé possible (status $(win.eventdata.status)) pour $(win.eventdata.targetUserName) depuis $(win.eventdata.ipAddress)</description>
+    <mitre>
+      <id>T1558.001</id>
+    </mitre>
+    <group>golden_ticket,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Énumération de comptes Kerberos (kerbrute userenum) : TGT demandé pour un compte inexistant (0x6) -->
+  <rule id="410105" level="3">
+    <if_sid>60104</if_sid>
+    <field name="win.system.eventID">^4768$</field>
+    <field name="win.eventdata.status">^0x6$</field>
+    <description>TGT demandé pour un compte inexistant ($(win.eventdata.targetUserName))</description>
+    <group>kerberos_enum,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <rule id="410106" level="10" frequency="6" timeframe="120">
+    <if_sid>410105</if_sid>
+    <if_matched_sid>410105</if_matched_sid>
+    <same_field>win.eventdata.ipAddress</same_field>
+    <not_same_field>win.eventdata.targetUserName</not_same_field>
+    <description>Énumération de comptes Kerberos (kerbrute ?) depuis $(win.eventdata.ipAddress)</description>
+    <mitre>
+      <id>T1087.002</id>
+    </mitre>
+    <group>kerberos_enum,correlation,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Password spraying Kerberos : pré-auth échouée (4771) sur plusieurs comptes depuis la même IP -->
+  <rule id="410107" level="3">
+    <if_sid>60104</if_sid>
+    <field name="win.system.eventID">^4771$</field>
+    <field name="win.eventdata.status">^0x18$</field>
+    <description>Pré-authentification Kerberos échouée pour $(win.eventdata.targetUserName)</description>
+    <group>authentication_failed,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <rule id="410108" level="13" frequency="6" timeframe="120">
+    <if_sid>410107</if_sid>
+    <if_matched_sid>410107</if_matched_sid>
+    <same_field>win.eventdata.ipAddress</same_field>
+    <not_same_field>win.eventdata.targetUserName</not_same_field>
+    <description>Password spraying Kerberos depuis $(win.eventdata.ipAddress) (plusieurs comptes, mot de passe erroné)</description>
+    <mitre>
+      <id>T1110.003</id>
+    </mitre>
+    <group>password_spraying,correlation,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Password spraying NTLM / SMB / RDP : 4625 sur plusieurs comptes depuis la même IP -->
+  <rule id="410109" level="13" frequency="6" timeframe="120">
+    <if_sid>60122</if_sid>
+    <if_matched_sid>60122</if_matched_sid>
+    <same_field>win.eventdata.ipAddress</same_field>
+    <not_same_field>win.eventdata.targetUserName</not_same_field>
+    <description>Password spraying depuis $(win.eventdata.ipAddress) : échecs d'authentification sur plusieurs comptes</description>
+    <mitre>
+      <id>T1110.003</id>
+    </mitre>
+    <group>password_spraying,correlation,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Mimikatz & co : mots-clés de modules (Sysmon 1) -->
+  <rule id="410110" level="15">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(sekurlsa::|lsadump::|kerberos::(ptt|golden|list|ask)|privilege::debug|crypto::(capi|cng|certificates)|token::elevate|misc::(skeleton|memssp)|dpapi::|vault::cred|Invoke-Mimikatz)</field>
+    <description>Mimikatz : module $(win.eventdata.commandLine) exécuté par $(win.eventdata.user)</description>
+    <mitre>
+      <id>T1003.001</id>
+      <id>T1003.006</id>
+    </mitre>
+    <group>mimikatz,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Outils offensifs AD identifiés par OriginalFileName (résiste au renommage du binaire) -->
+  <rule id="410111" level="14">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.originalFileName" type="pcre2">(?i)^(mimikatz|rubeus|sharphound|certify|kekeo|safetykatz|sharpkatz|internalmonologue|sharpdpapi|adfind|pypykatz|nanodump|lazagne|sharpview|koh|whisker|sharpgpoabuse|krbrelayup)\.exe$</field>
+    <description>Outil offensif AD exécuté : $(win.eventdata.originalFileName) ($(win.eventdata.image)) par $(win.eventdata.user)</description>
+    <mitre>
+      <id>T1588.002</id>
+      <id>T1087.002</id>
+    </mitre>
+    <group>hacktool,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Rubeus / Kekeo : verbes Kerberos en ligne de commande -->
+  <rule id="410112" level="14">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)\s(kerberoast|asreproast|asktgt|asktgs|tgtdeleg|s4u|golden|silver|diamond|createnetonly|ptt|dump\s+/service)\b.*\s/(user|outfile|format|aes256|rc4|impersonateuser|ticket|nowrap|service|luid|domain)</field>
+    <description>Abus Kerberos via outil offensif (Rubeus/Kekeo) : $(win.eventdata.commandLine)</description>
+    <mitre>
+      <id>T1558</id>
+    </mitre>
+    <group>hacktool,kerberos,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Dump LSASS : comsvcs.dll MiniDump, procdump -ma lsass, createdump -->
+  <rule id="410113" level="15">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(comsvcs(\.dll)?[,\s]+(#\s*\+?24|MiniDump)|procdump(64)?(\.exe)?\s.*(-ma|-mm|/ma)\s.*lsass|createdump(\.exe)?\s.*-f\s|rdrleakdiag.*/fullmemdmp|Out-Minidump)</field>
+    <description>Dump mémoire de LSASS : $(win.eventdata.commandLine)</description>
+    <mitre>
+      <id>T1003.001</id>
+    </mitre>
+    <group>lsass_dump,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Accès à LSASS avec des droits de lecture mémoire (Sysmon 10) par un processus non système -->
+  <rule id="410114" level="12">
+    <if_sid>61612</if_sid>
+    <field name="win.eventdata.targetImage" type="pcre2">(?i)\\lsass\.exe$</field>
+    <field name="win.eventdata.grantedAccess" type="pcre2">(?i)^0x(1010|1410|1438|143a|1418|1f0fff|1f1fff|1f2fff|1f3fff|1fffff|40|10)$</field>
+    <field name="win.eventdata.sourceImage" type="pcre2" negate="yes">(?i)\\(MsMpEng|MsSense|SenseIR|wininit|csrss|services|svchost|lsm|smss|wmiprvse|taskmgr|vmtoolsd|MpDefenderCoreService)\.exe$</field>
+    <description>Accès mémoire suspect à LSASS par $(win.eventdata.sourceImage) (GrantedAccess $(win.eventdata.grantedAccess))</description>
+    <mitre>
+      <id>T1003.001</id>
+    </mitre>
+    <group>lsass_dump,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Vol de NTDS.dit : ntdsutil IFM, vssadmin/diskshadow/wmic shadowcopy, esentutl, copie depuis shadow copy -->
+  <rule id="410115" level="13">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(ntdsutil.*(ifm|create\s+full|\bac\s+i\s+ntds)|vssadmin(\.exe)?\s+create\s+shadow|wmic.*shadowcopy\s+call\s+create|diskshadow(\.exe)?\s+/s|esentutl(\.exe)?\s.*/(y|vss).*ntds|HarddiskVolumeShadowCopy\d+\\.*(ntds\.dit|\\config\\(SAM|SYSTEM|SECURITY))|reg(\.exe)?\s+save\s+hklm\\(sam|system|security))</field>
+    <description>Extraction de la base AD / ruches SAM : $(win.eventdata.commandLine)</description>
+    <mitre>
+      <id>T1003.003</id>
+      <id>T1003.002</id>
+    </mitre>
+    <group>ntds_dump,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Fichier ntds.dit ou dump LSASS créé hors de son emplacement légitime (Sysmon 11) -->
+  <rule id="410116" level="13">
+    <if_sid>61613</if_sid>
+    <field name="win.eventdata.targetFilename" type="pcre2">(?i)(\\ntds\.dit$|lsass.*\.(dmp|dump|bin)$|\\(SAM|SYSTEM|SECURITY)\.(save|hiv|bak)$)</field>
+    <field name="win.eventdata.targetFilename" type="pcre2" negate="yes">(?i)^[a-z]:\\Windows\\NTDS\\</field>
+    <description>Copie de ntds.dit / dump LSASS / ruche SAM créée : $(win.eventdata.targetFilename) par $(win.eventdata.image)</description>
+    <mitre>
+      <id>T1003.003</id>
+      <id>T1003.001</id>
+    </mitre>
+    <group>ntds_dump,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Recherche de mots de passe GPP (cpassword) dans SYSVOL -->
+  <rule id="410117" level="12">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(findstr.*cpassword|Get-GPPPassword|Get-CachedGPPPassword|gpp-decrypt)</field>
+    <description>Recherche de mots de passe GPP dans SYSVOL : $(win.eventdata.commandLine)</description>
+    <mitre>
+      <id>T1552.006</id>
+    </mitre>
+    <group>gpp_password,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Variantes 4688 (pour les postes sans Sysmon ; nécessite "Include command line in process creation events") -->
+  <rule id="410118" level="15">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^4688$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(sekurlsa::|lsadump::|kerberos::(ptt|golden)|privilege::debug|misc::skeleton|Invoke-Mimikatz|comsvcs(\.dll)?[,\s]+(#\s*\+?24|MiniDump)|procdump(64)?(\.exe)?\s.*-ma\s.*lsass|ntdsutil.*(ifm|create\s+full)|vssadmin(\.exe)?\s+create\s+shadow|reg(\.exe)?\s+save\s+hklm\\(sam|system|security))</field>
+    <description>Vol d'identifiants (4688) : $(win.eventdata.commandLine) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1003</id>
+    </mitre>
+    <group>mimikatz,lsass_dump,ntds_dump,</group>
+    <options>no_full_log</options>
+  </rule>
+
+</group>
+
+<!-- ============================================================================
+     2. PRIVILEGE ESCALATION / PERSISTENCE dans l'annuaire
+     ============================================================================ -->
+<group name="windows,ad,sentinel_ad,privilege_escalation,persistence,">
+
+  <!-- Ajout à un groupe très privilégié, identifié par RID/SID (indépendant de la langue).
+       Couvre aussi des groupes que le ruleset standard ne surveille pas :
+       Schema Admins(518), GPCO(520), Key Admins(526), Enterprise Key Admins(527),
+       Account/Server/Print Operators (548/549/550). -->
+  <rule id="410120" level="12">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID" type="pcre2">^(4728|4732|4756)$</field>
+    <field name="win.eventdata.targetSid" type="pcre2">^S-1-5-21-\d+-\d+-\d+-(512|518|519|520|526|527)$|^S-1-5-32-(544|548|549|550|551)$</field>
+    <description>Ajout de $(win.eventdata.memberSid) au groupe privilégié $(win.eventdata.targetUserName) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1098</id>
+      <id>T1078.002</id>
+    </mitre>
+    <group>group_changed,privileged_group,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Ajout à DnsAdmins / Administrateurs DNS (RID variable -> par nom) : vecteur ServerLevelPluginDll -->
+  <rule id="410121" level="12">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID" type="pcre2">^(4728|4732|4756)$</field>
+    <field name="win.eventdata.targetUserName" type="pcre2">(?i)^(DnsAdmins|Administrateurs DNS|Exchange Windows Permissions|Exchange Trusted Subsystem|Organization Management|Cert Publishers|Éditeurs de certificats)$</field>
+    <description>Ajout de $(win.eventdata.memberSid) au groupe sensible $(win.eventdata.targetUserName) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1098</id>
+    </mitre>
+    <group>group_changed,privileged_group,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Retrait d'un compte du groupe Protected Users (RID 525) -->
+  <rule id="410122" level="10">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID" type="pcre2">^(4729|4733|4757)$</field>
+    <field name="win.eventdata.targetSid" type="pcre2">^S-1-5-21-\d+-\d+-\d+-525$</field>
+    <description>Compte $(win.eventdata.memberSid) retiré de Protected Users par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1562</id>
+    </mitre>
+    <group>group_changed,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- 5136 : ACE DCSync ajoutée sur l'objet domaine (Add-DomainObjectAcl -Rights DCSync, ntlmrelayx escalate-user) -->
+  <rule id="410123" level="15">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^5136$</field>
+    <field name="win.eventdata.attributeLDAPDisplayName" type="pcre2">(?i)^nTSecurityDescriptor$</field>
+    <field name="win.eventdata.objectClass" type="pcre2">(?i)^domainDNS$</field>
+    <field name="win.eventdata.attributeValue" type="pcre2">(?i)1131f6aa-9c07-11d1-f79f-00c04fc2dcd2|1131f6ad-9c07-11d1-f79f-00c04fc2dcd2|89e95b76-444d-4c62-991a-0facbeda640c</field>
+    <description>Droits DCSync accordés sur le domaine (modification ACL par $(win.eventdata.subjectUserName))</description>
+    <mitre>
+      <id>T1222.001</id>
+      <id>T1003.006</id>
+    </mitre>
+    <group>acl_abuse,dcsync,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- 5136 : modification de AdminSDHolder (persistance via SDProp) -->
+  <rule id="410124" level="13">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^5136$</field>
+    <field name="win.eventdata.objectDN" type="pcre2">(?i)^CN=AdminSDHolder,CN=System,</field>
+    <description>Objet AdminSDHolder modifié ($(win.eventdata.attributeLDAPDisplayName)) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1098</id>
+    </mitre>
+    <group>acl_abuse,adminsdholder,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- 5136 : délégation contrainte basée sur la ressource (RBCD) -->
+  <rule id="410125" level="12">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^5136$</field>
+    <field name="win.eventdata.attributeLDAPDisplayName" type="pcre2">(?i)^msDS-AllowedToActOnBehalfOfOtherIdentity$</field>
+    <field name="win.eventdata.operationType">%%14674</field>
+    <description>RBCD : msDS-AllowedToActOnBehalfOfOtherIdentity écrit sur $(win.eventdata.objectDN) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1134.001</id>
+    </mitre>
+    <group>delegation_abuse,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- 5136 : Shadow Credentials (Whisker, pyWhisker, ntlmrelayx -shadow-credentials) -->
+  <rule id="410126" level="12">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^5136$</field>
+    <field name="win.eventdata.attributeLDAPDisplayName" type="pcre2">(?i)^msDS-KeyCredentialLink$</field>
+    <field name="win.eventdata.operationType">%%14674</field>
+    <field name="win.eventdata.subjectUserName" type="pcre2" negate="yes">(?i)\$$|^MSOL_|^ADSync</field>
+    <description>Shadow Credentials : msDS-KeyCredentialLink écrit sur $(win.eventdata.objectDN) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1556</id>
+    </mitre>
+    <group>shadow_credentials,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- 5136 : SPN ajouté sur un compte utilisateur (Kerberoasting ciblé) -->
+  <rule id="410127" level="10">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^5136$</field>
+    <field name="win.eventdata.attributeLDAPDisplayName" type="pcre2">(?i)^servicePrincipalName$</field>
+    <field name="win.eventdata.objectClass" type="pcre2">(?i)^user$</field>
+    <field name="win.eventdata.operationType">%%14674</field>
+    <description>SPN $(win.eventdata.attributeValue) ajouté sur le compte utilisateur $(win.eventdata.objectDN) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1558.003</id>
+    </mitre>
+    <group>kerberoasting,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- 5136 : délégation contrainte ajoutée -->
+  <rule id="410128" level="10">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^5136$</field>
+    <field name="win.eventdata.attributeLDAPDisplayName" type="pcre2">(?i)^msDS-AllowedToDelegateTo$</field>
+    <field name="win.eventdata.operationType">%%14674</field>
+    <description>Délégation contrainte vers $(win.eventdata.attributeValue) ajoutée sur $(win.eventdata.objectDN) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1134</id>
+    </mitre>
+    <group>delegation_abuse,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- 5136 : GPO modifiée (redirection gPCFileSysPath = alerte haute, autres = traçabilité) -->
+  <rule id="410129" level="12">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^5136$</field>
+    <field name="win.eventdata.objectClass" type="pcre2">(?i)^groupPolicyContainer$</field>
+    <field name="win.eventdata.attributeLDAPDisplayName" type="pcre2">(?i)^(gPCFileSysPath|nTSecurityDescriptor)$</field>
+    <description>GPO $(win.eventdata.objectDN) : chemin SYSVOL ou ACL modifié par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1484.001</id>
+    </mitre>
+    <group>gpo_abuse,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <rule id="410130" level="8">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^5136$</field>
+    <field name="win.eventdata.objectClass" type="pcre2">(?i)^groupPolicyContainer$</field>
+    <field name="win.eventdata.attributeLDAPDisplayName" type="pcre2">(?i)^(versionNumber|gPCMachineExtensionNames|gPCUserExtensionNames)$</field>
+    <description>GPO $(win.eventdata.objectDN) modifiée par $(win.eventdata.subjectUserName) (vérifier le changement)</description>
+    <mitre>
+      <id>T1484.001</id>
+    </mitre>
+    <group>gpo_change,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- 4738/4742 : drapeaux UserAccountControl dangereux activés
+       %%2096 Don't Require Preauth | %%2093 Trusted For Delegation | %%2098 Trusted To Authenticate For Delegation
+       %%2082 Password Not Required | %%2095 Use DES Key Only | %%2091 Reversible Encryption -->
+  <rule id="410131" level="12">
+    <if_sid>60110, 60121</if_sid>
+    <field name="win.system.eventID" type="pcre2">^(4738|4742)$</field>
+    <field name="win.eventdata.userAccountControl" type="pcre2">%%(2096|2093|2098)\b</field>
+    <description>Drapeau UAC dangereux (pré-auth désactivée / délégation) activé sur $(win.eventdata.targetUserName) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1558.004</id>
+      <id>T1098</id>
+    </mitre>
+    <group>uac_change,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <rule id="410132" level="10">
+    <if_sid>60110, 60121</if_sid>
+    <field name="win.system.eventID" type="pcre2">^(4738|4742)$</field>
+    <field name="win.eventdata.userAccountControl" type="pcre2">%%(2082|2095|2091)\b</field>
+    <description>Affaiblissement du compte $(win.eventdata.targetUserName) (mot de passe non requis / DES / chiffrement réversible) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1098</id>
+    </mitre>
+    <group>uac_change,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- SID History injecté (4765 succès, 4766 échec) -->
+  <rule id="410133" level="14">
+    <if_sid>60103, 60104</if_sid>
+    <field name="win.system.eventID" type="pcre2">^(4765|4766)$</field>
+    <description>SID History ajouté au compte $(win.eventdata.targetUserName) (SID $(win.eventdata.sidList))</description>
+    <mitre>
+      <id>T1134.005</id>
+    </mitre>
+    <group>sid_history,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Mot de passe DSRM changé (porte dérobée administrateur local du DC) -->
+  <rule id="410134" level="12">
+    <if_sid>60103, 60104</if_sid>
+    <field name="win.system.eventID">^4794$</field>
+    <description>Tentative de définition du mot de passe DSRM par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1098</id>
+    </mitre>
+    <group>dsrm,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- noPac (CVE-2021-42278/42287) : compte machine renommé sans $ final -->
+  <rule id="410135" level="14">
+    <if_sid>60110</if_sid>
+    <field name="win.system.eventID">^4781$</field>
+    <field name="win.eventdata.oldTargetUserName" type="pcre2">\$$</field>
+    <field name="win.eventdata.newTargetUserName" type="pcre2" negate="yes">\$$</field>
+    <description>noPac : compte machine $(win.eventdata.oldTargetUserName) renommé en $(win.eventdata.newTargetUserName) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1078.002</id>
+      <id>T1068</id>
+    </mitre>
+    <group>nopac,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Zerologon (CVE-2020-1472) : compte machine modifié par ANONYMOUS LOGON -->
+  <rule id="410136" level="15">
+    <if_sid>60121</if_sid>
+    <field name="win.system.eventID">^4742$</field>
+    <field name="win.eventdata.subjectUserName" type="pcre2">(?i)^ANONYMOUS LOGON$</field>
+    <description>Zerologon : compte machine $(win.eventdata.targetUserName) modifié par ANONYMOUS LOGON</description>
+    <mitre>
+      <id>T1210</id>
+    </mitre>
+    <group>zerologon,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Compte machine créé par un utilisateur (MachineAccountQuota : prérequis RBCD / noPac / KrbRelayUp).
+       Niveau bas : ajoutez vos comptes de jonction au domaine dans le negate. -->
+  <rule id="410137" level="6">
+    <if_sid>60121</if_sid>
+    <field name="win.system.eventID">^4741$</field>
+    <field name="win.eventdata.subjectUserName" type="pcre2" negate="yes">(?i)\$$|^svc_join$</field>
+    <description>Compte machine $(win.eventdata.targetUserName) créé par l'utilisateur $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1136.002</id>
+    </mitre>
+    <group>machine_account,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- ADCS ESC1/ESC6 : certificat émis avec SAN arbitraire (UPN) - nécessite l'audit de la CA -->
+  <rule id="410138" level="12">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID" type="pcre2">^(4886|4887)$</field>
+    <field name="win.eventdata.attributes" type="pcre2">(?i)SAN:.*upn=</field>
+    <description>ADCS : certificat demandé par $(win.eventdata.requester) avec un SAN personnalisé (ESC1/ESC6)</description>
+    <mitre>
+      <id>T1649</id>
+    </mitre>
+    <group>adcs,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- DnsAdmins : chargement de DLL dans le service DNS -->
+  <rule id="410139" level="14">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)dnscmd.*/config.*/serverlevelplugindll</field>
+    <description>DnsAdmins abuse : ServerLevelPluginDll configuré ($(win.eventdata.commandLine))</description>
+    <mitre>
+      <id>T1574.002</id>
+    </mitre>
+    <group>dnsadmins,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Tâche planifiée créée avec une charge suspecte -->
+  <rule id="410140" level="10">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^4698$</field>
+    <field name="win.eventdata.taskContent" type="pcre2">(?i)(\\Users\\Public\\|\\AppData\\|\\Temp\\|\\ProgramData\\[^\\]+\.(exe|dll|ps1|bat)|powershell.*(-enc|-e\s|iex|downloadstring)|cmd(\.exe)?\s+/c|rundll32|mshta|regsvr32|wscript|cscript|https?://)</field>
+    <field name="win.eventdata.subjectUserName" type="pcre2" negate="yes">(?i)\$$|^SYSTEM$</field>
+    <description>Tâche planifiée suspecte $(win.eventdata.taskName) créée par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1053.005</id>
+    </mitre>
+    <group>scheduled_task,</group>
+    <options>no_full_log</options>
+  </rule>
+
+
+  <!-- Driver noyau non signé ou outil connu (mimidrv, Skeleton Key, BYOVD) -->
+  <rule id="410142" level="12">
+    <if_sid>61608</if_sid>
+    <field name="win.eventdata.signed" type="pcre2">(?i)^false$</field>
+    <description>Driver noyau non signé chargé : $(win.eventdata.imageLoaded)</description>
+    <mitre>
+      <id>T1014</id>
+      <id>T1068</id>
+    </mitre>
+    <group>driver_load,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <rule id="410143" level="15">
+    <if_sid>61608</if_sid>
+    <field name="win.eventdata.imageLoaded" type="pcre2">(?i)\\(mimidrv|mimikatz|RTCore64|gdrv|dbutil_2_3|procexp152)\.sys$</field>
+    <description>Driver offensif / vulnérable connu chargé : $(win.eventdata.imageLoaded)</description>
+    <mitre>
+      <id>T1068</id>
+      <id>T1014</id>
+    </mitre>
+    <group>driver_load,</group>
+    <options>no_full_log</options>
+  </rule>
+
+</group>
+
+<!-- ============================================================================
+     3. LATERAL MOVEMENT / EXECUTION
+     ============================================================================ -->
+<group name="windows,ad,sentinel_ad,lateral_movement,execution,">
+
+  <!-- Pass-the-Hash / Overpass-the-Hash : logon type 9 via seclogo (sekurlsa::pth, runas /netonly) -->
+  <rule id="410150" level="12">
+    <if_sid>60106</if_sid>
+    <field name="win.system.eventID">^4624$</field>
+    <field name="win.eventdata.logonType">^9$</field>
+    <field name="win.eventdata.logonProcessName" type="pcre2">(?i)^seclogo$</field>
+    <description>Pass-the-Hash possible : logon type 9 (NewCredentials) pour $(win.eventdata.targetUserName) -> $(win.eventdata.targetOutboundUserName)</description>
+    <mitre>
+      <id>T1550.002</id>
+    </mitre>
+    <group>pass_the_hash,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Service suspect installé (PsExec, Impacket smbexec/psexec, services one-liner) -->
+  <rule id="410151" level="12">
+    <if_sid>61138</if_sid>
+    <field name="win.eventdata.imagePath" type="pcre2">(?i)(PSEXESVC|%COMSPEC%|cmd(\.exe)?\s+/[qc]\s|powershell|pwsh|\\\\127\.0\.0\.1\\|\\ADMIN\$\\|\\C\$\\|\.bat\b|rundll32|mshta|regsvr32|\\Users\\Public\\|\\Temp\\|\\AppData\\)</field>
+    <description>Service suspect installé : $(win.eventdata.serviceName) -> $(win.eventdata.imagePath)</description>
+    <mitre>
+      <id>T1569.002</id>
+      <id>T1543.003</id>
+    </mitre>
+    <group>service_install,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <rule id="410152" level="12">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^4697$</field>
+    <field name="win.eventdata.serviceFileName" type="pcre2">(?i)(PSEXESVC|%COMSPEC%|cmd(\.exe)?\s+/[qc]\s|powershell|pwsh|\\\\127\.0\.0\.1\\|\\ADMIN\$\\|\.bat\b|rundll32|mshta|regsvr32|\\Users\\Public\\|\\Temp\\)</field>
+    <description>Service suspect installé (4697) : $(win.eventdata.serviceName) -> $(win.eventdata.serviceFileName) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1569.002</id>
+      <id>T1543.003</id>
+    </mitre>
+    <group>service_install,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Impacket wmiexec / dcomexec / atexec : sortie redirigée vers \\127.0.0.1\ADMIN$ -->
+  <rule id="410153" level="14">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)cmd(\.exe)?\s+/Q\s+/c\s.*\\\\127\.0\.0\.1\\(ADMIN|C)\$\\__</field>
+    <description>Exécution distante Impacket (wmiexec/dcomexec/atexec) : $(win.eventdata.commandLine)</description>
+    <mitre>
+      <id>T1047</id>
+      <id>T1021.003</id>
+    </mitre>
+    <group>impacket,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Dépôt d'exécutable sur partage administratif (PsExec, smbexec, copie d'outils) -->
+  <rule id="410154" level="12">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^5145$</field>
+    <field name="win.eventdata.shareName" type="pcre2">(?i)\\(ADMIN|C)\$$</field>
+    <field name="win.eventdata.relativeTargetName" type="pcre2">(?i)(\.(exe|dll|bat|ps1|vbs|hta|scr)$|PSEXESVC)</field>
+    <description>Fichier exécutable $(win.eventdata.relativeTargetName) écrit sur $(win.eventdata.shareName) depuis $(win.eventdata.ipAddress) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1021.002</id>
+      <id>T1570</id>
+    </mitre>
+    <group>admin_share,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- PowerShell : download cradle / exécution encodée cachée -->
+  <rule id="410155" level="12">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(iex|Invoke-Expression).*(DownloadString|DownloadData|Net\.WebClient|Invoke-WebRequest|iwr\s|irm\s|Invoke-RestMethod)|(DownloadString|DownloadData)\(.*(iex|Invoke-Expression)</field>
+    <description>PowerShell : téléchargement et exécution en mémoire ($(win.eventdata.commandLine))</description>
+    <mitre>
+      <id>T1059.001</id>
+      <id>T1105</id>
+    </mitre>
+    <group>powershell,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <rule id="410156" level="10">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\(powershell|pwsh)\.exe$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)\s-(e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+[A-Za-z0-9+/=]{20,}</field>
+    <description>PowerShell avec commande encodée en base64 lancé par $(win.eventdata.user)</description>
+    <mitre>
+      <id>T1059.001</id>
+      <id>T1027</id>
+    </mitre>
+    <group>powershell,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- PowerShell ScriptBlock (4104) : modules offensifs AD (PowerView, PowerSploit, Invoke-Kerberoast...) -->
+  <rule id="410157" level="14">
+    <if_sid>91801</if_sid>
+    <field name="win.system.eventID">^4104$</field>
+    <field name="win.eventdata.scriptBlockText" type="pcre2">(?i)(Invoke-Mimikatz|Invoke-Kerberoast|Invoke-DCSync|Invoke-BloodHound|Invoke-ShareFinder|Invoke-UserHunter|Get-GPPPassword|Add-DomainObjectAcl|Set-DomainObject|Get-DomainUser\s.*-SPN|Invoke-ACLScanner|Invoke-Rubeus|Invoke-SMBExec|Invoke-WMIExec|Invoke-TheHash|PowerUp|Invoke-PowerShellTcp|New-MachineAccount|Invoke-Portscan)</field>
+    <description>PowerShell offensif AD détecté (ScriptBlock) sur $(win.system.computer)</description>
+    <mitre>
+      <id>T1059.001</id>
+      <id>T1087.002</id>
+    </mitre>
+    <group>powershell,hacktool,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <rule id="410158" level="12">
+    <if_sid>91801</if_sid>
+    <field name="win.system.eventID">^4104$</field>
+    <field name="win.eventdata.scriptBlockText" type="pcre2">(?i)(iex|Invoke-Expression).*(DownloadString|DownloadData|Net\.WebClient|Invoke-WebRequest|Invoke-RestMethod)</field>
+    <description>PowerShell : script téléchargé et exécuté en mémoire (ScriptBlock) sur $(win.system.computer)</description>
+    <mitre>
+      <id>T1059.001</id>
+    </mitre>
+    <group>powershell,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- LOLBins de téléchargement / décodage -->
+  <rule id="410159" level="12">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(certutil(\.exe)?\s.*(-urlcache|-verifyctl|-decode\s|-decodehex)|bitsadmin(\.exe)?\s.*/transfer|mshta(\.exe)?\s+(https?|javascript|vbscript):|regsvr32(\.exe)?\s.*/i:https?://)</field>
+    <description>LOLBin utilisé pour télécharger / décoder une charge : $(win.eventdata.commandLine)</description>
+    <mitre>
+      <id>T1105</id>
+      <id>T1140</id>
+      <id>T1218</id>
+    </mitre>
+    <group>lolbin,</group>
+    <options>no_full_log</options>
+  </rule>
+
+</group>
+
+<!-- ============================================================================
+     4. DISCOVERY : reconnaissance AD
+     ============================================================================ -->
+<group name="windows,ad,sentinel_ad,discovery,">
+
+  <!-- BloodHound / SharpHound par arguments (binaire renommé) -->
+  <rule id="410170" level="12">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(\s(-c|--collectionmethods?|--CollectionMethod)\s+(all|dconly|session|acl|loggedon|trusts|objectprops|group)\b|Invoke-BloodHound|--zipfilename|--outputdirectory.*--)</field>
+    <description>Collecte BloodHound/SharpHound : $(win.eventdata.commandLine)</description>
+    <mitre>
+      <id>T1087.002</id>
+      <id>T1482</id>
+    </mitre>
+    <group>bloodhound,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Énumération des trusts / DC / groupes privilégiés (niveau moyen : les admins le font aussi) -->
+  <rule id="410171" level="8">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(nltest(\.exe)?\s.*/(domain_trusts|all_trusts|dclist|dsgetdc|trusted_domains)|net1?(\.exe)?\s+group\s+"?(Domain Admins|Enterprise Admins|Schema Admins|Admins du domaine|Administrateurs de l'entreprise|Administrateurs du sch.ma)"?\s.*/do|net1?(\.exe)?\s+localgroup\s+"?(administrators|administrateurs)"?\s.*/do|dsquery(\.exe)?\s+(\*|user|computer|group)\s|Get-ADTrust|Get-DomainTrust|\[System\.DirectoryServices\.ActiveDirectory\.Domain\]::GetCurrentDomain)</field>
+    <description>Reconnaissance AD (trusts / DC / groupes privilégiés) : $(win.eventdata.commandLine)</description>
+    <mitre>
+      <id>T1482</id>
+      <id>T1069.002</id>
+    </mitre>
+    <group>ad_recon,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Recon en rafale : 4 commandes de reconnaissance en 5 min par le même utilisateur -->
+  <rule id="410172" level="12" frequency="4" timeframe="300">
+    <if_sid>410171</if_sid>
+    <if_matched_sid>410171</if_matched_sid>
+    <same_field>win.eventdata.user</same_field>
+    <description>Reconnaissance AD en rafale par $(win.eventdata.user)</description>
+    <mitre>
+      <id>T1087.002</id>
+    </mitre>
+    <group>ad_recon,correlation,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- AdFind par arguments (binaire renommé) -->
+  <rule id="410173" level="12">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)\s-(f|sc)\s+.*(objectcategory=|trustdmp|dcmodes|adinfo|computers_pwdnotreqd|domainlist)</field>
+    <description>Énumération LDAP de type AdFind : $(win.eventdata.commandLine)</description>
+    <mitre>
+      <id>T1087.002</id>
+      <id>T1482</id>
+    </mitre>
+    <group>ad_recon,</group>
+    <options>no_full_log</options>
+  </rule>
+
+</group>
+
+<!-- ============================================================================
+     5. DEFENSE EVASION
+     ============================================================================ -->
+<group name="windows,ad,sentinel_ad,defense_evasion,">
+
+  <!-- Journal Sécurité effacé (1102) - le ruleset standard le classe en niveau 5/9 -->
+  <rule id="410180" level="12">
+    <if_sid>60017, 60100</if_sid>
+    <field name="win.system.eventID">^1102$</field>
+    <description>Journal Sécurité effacé sur $(win.system.computer) par $(win.eventdata.subjectUserName)</description>
+    <mitre>
+      <id>T1070.001</id>
+    </mitre>
+    <group>log_clearing,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Autre journal effacé (System 104) -->
+  <rule id="410181" level="10">
+    <if_sid>60007</if_sid>
+    <field name="win.system.eventID">^104$</field>
+    <description>Journal $(win.eventdata.channel) effacé sur $(win.system.computer)</description>
+    <mitre>
+      <id>T1070.001</id>
+    </mitre>
+    <group>log_clearing,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Effacement / désactivation des journaux en ligne de commande -->
+  <rule id="410182" level="12">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)(wevtutil(\.exe)?\s+(cl|clear-log|sl\s.*/e:false)|Clear-EventLog|Remove-EventLog|auditpol(\.exe)?\s+/(clear|remove|set\s.*/(success|failure):disable))</field>
+    <description>Effacement / désactivation des journaux : $(win.eventdata.commandLine)</description>
+    <mitre>
+      <id>T1070.001</id>
+      <id>T1562.002</id>
+    </mitre>
+    <group>log_clearing,</group>
+    <options>no_full_log</options>
+  </rule>
+
+</group>
